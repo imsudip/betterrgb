@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "betterRGB",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "com.betterrgb.app",
   "build": {
     "frontendDist": "../dist",
@@ -22,7 +22,8 @@
         "fullscreen": false,
         "center": true,
         "decorations": false,
-        "shadow": true
+        "shadow": true,
+        "create": false
       }
     ],
     "security": {

@@ -1,75 +1,100 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// FFT window size. 2048 gives ~23 Hz resolution at 48 kHz, enough to separate
-/// bass notes that a 1024-point transform smears together.
-const FFT_SIZE: usize = 2048;
+/// FFT window size. 4096 gives ~11.7 Hz resolution at 48 kHz, cleanly separating
+/// adjacent bass bands down to 50 Hz without aliasing two bars onto the same bin.
+const FFT_SIZE: usize = 4096;
 
-/// Number of log-spaced visualizer bands. Must stay in sync with the frontend
-/// spectrum meter, which renders this many bars.
+/// Power-of-two lock-free SPSC ring buffer capacity (>= 2 * FFT_SIZE).
+const RING_CAP: usize = 8192;
+const RING_MASK: usize = RING_CAP - 1;
+
+/// Number of log-spaced visualizer bands. Must stay in sync with the frontend.
 pub const NUM_BANDS: usize = 24;
 
-/// Musical range the bands cover.
-///
-/// The floor is 50 Hz rather than 30 Hz because almost nothing in consumer audio
-/// has real energy below that, and speakers roll off there. Bands mapped under
-/// 50 Hz therefore sat permanently dark - which is what made the bottom rows of
-/// the display never light. The ceiling is 10 kHz because above that is mostly
-/// noise and cymbal wash.
 const F_MIN: f32 = 50.0;
 const F_MAX: f32 = 10_000.0;
-
-/// Pink noise falls about 3 dB per octave. Compensating for that is what makes
-/// the treble bands respond as strongly as the bass ones.
 const TILT_DB_PER_OCTAVE: f32 = 3.0;
-
-/// Dynamic range mapped onto the LED height, in dB below the tracked peak.
 const DYNAMIC_RANGE_DB: f32 = 42.0;
-
-/// Headroom below the tracked reference. Without this the loudest band is always
-/// normalized to exactly 100%, so quiet passages look as loud as loud ones and the
-/// display feels permanently maxed out. This leaves peaks around 76%, so 1x is a
-/// comfortable default and the knob still has useful range on both sides.
 const HEADROOM_DB: f32 = 10.0;
-
-/// How fast the adaptive gain reference falls, in dB per second.
 const AGC_RELEASE_DB_PER_SEC: f32 = 8.0;
-
-/// Below this magnitude the input is just noise floor, so we output true zero.
 const GATE_MAG: f32 = 0.0006;
 
-/// Compute per-band FFT bin ranges, log-spaced so every band covers an equal
-/// number of octaves. Grouping these by index is therefore a sensible musical
-/// split (bass / mid / treble), unlike the old linear-frequency table.
+/// Lock-free single-producer / single-consumer ring buffer for WASAPI loopback audio.
+/// The real-time audio callback never acquires a mutex and never allocates or shifts memory.
+struct AudioRingBuffer {
+    samples: Box<[AtomicU32; RING_CAP]>,
+    write_pos: AtomicUsize,
+}
+
+impl AudioRingBuffer {
+    fn new() -> Self {
+        let mut vec = Vec::with_capacity(RING_CAP);
+        for _ in 0..RING_CAP {
+            vec.push(AtomicU32::new(0));
+        }
+        let samples: Box<[AtomicU32; RING_CAP]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .expect("ring buffer length matches RING_CAP");
+        Self {
+            samples,
+            write_pos: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn push(&self, sample: f32) {
+        let pos = self.write_pos.load(Ordering::Relaxed);
+        self.samples[pos & RING_MASK].store(sample.to_bits(), Ordering::Relaxed);
+        self.write_pos.store(pos.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Copy the most recent `dst.len()` samples into `dst`. Returns `false` if fewer
+    /// than `dst.len()` samples have been written since startup.
+    fn read_latest(&self, dst: &mut [f32]) -> bool {
+        let end = self.write_pos.load(Ordering::Acquire);
+        if end < dst.len() {
+            return false;
+        }
+        let start = end - dst.len();
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let bits = self.samples[(start + i) & RING_MASK].load(Ordering::Relaxed);
+            *slot = f32::from_bits(bits);
+        }
+        true
+    }
+}
+
 struct BandTable {
-    edges: Vec<(usize, usize)>,
-    tilt_db: Vec<f32>,
+    edges: [(usize, usize); NUM_BANDS],
+    tilt_db: [f32; NUM_BANDS],
 }
 
 impl BandTable {
     fn new(sample_rate: f32) -> Self {
-        let bin_hz = sample_rate / FFT_SIZE as f32;
+        let bin_hz = (sample_rate / FFT_SIZE as f32).max(1.0);
         let nyquist_bin = FFT_SIZE / 2;
         let ratio = (F_MAX / F_MIN).powf(1.0 / NUM_BANDS as f32);
         let octaves_per_band = (F_MAX / F_MIN).log2() / NUM_BANDS as f32;
 
-        let mut edges = Vec::with_capacity(NUM_BANDS);
-        let mut tilt_db = Vec::with_capacity(NUM_BANDS);
+        let mut edges = [(1usize, 2usize); NUM_BANDS];
+        let mut tilt_db = [0.0f32; NUM_BANDS];
         let mut f = F_MIN;
 
         for i in 0..NUM_BANDS {
             let f_next = f * ratio;
-            let start = ((f / bin_hz).round() as usize).max(1);
+            let start = ((f / bin_hz).round() as usize).clamp(1, nyquist_bin - 1);
             let end = ((f_next / bin_hz).round() as usize)
                 .max(start + 1)
                 .min(nyquist_bin);
-            edges.push((start, end));
-            tilt_db.push(i as f32 * octaves_per_band * TILT_DB_PER_OCTAVE);
+            edges[i] = (start, end);
+            tilt_db[i] = i as f32 * octaves_per_band * TILT_DB_PER_OCTAVE;
             f = f_next;
         }
 
@@ -79,64 +104,75 @@ impl BandTable {
 
 #[derive(Clone)]
 pub struct AudioVisualizer {
-    pub energy: Arc<Mutex<Vec<f32>>>,
-    pub sensitivity: Arc<AtomicU32>, // Percentage: 100 = 1.0x, 200 = 2.0x
+    pub energy: Arc<Mutex<[f32; NUM_BANDS]>>,
+    pub sensitivity: Arc<AtomicU32>, // Percentage: 100 = 1.0x
+    target_fps: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
-
-unsafe impl Send for AudioVisualizer {}
-unsafe impl Sync for AudioVisualizer {}
 
 impl AudioVisualizer {
     pub fn new() -> Self {
         Self {
-            energy: Arc::new(Mutex::new(vec![0.0f32; NUM_BANDS])),
+            energy: Arc::new(Mutex::new([0.0f32; NUM_BANDS])),
             sensitivity: Arc::new(AtomicU32::new(100)),
+            target_fps: Arc::new(AtomicU32::new(60)),
             running: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
             handle: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Start capture if not already running. Joins any previous thread first, so
-    /// a quick stop/start pair can't race and leave capture permanently off.
+    pub fn set_target_fps(&self, fps: u32) {
+        // Cap FFT cadence at 60 Hz (16.6 ms latency): smooth for 60/120 FPS LEDs without wasted CPU.
+        let clamped = fps.clamp(30, 60);
+        self.target_fps.store(clamped, Ordering::Relaxed);
+    }
+
     pub fn start(&self) {
         let mut slot = self.handle.lock().unwrap();
         if let Some(prev) = slot.take() {
-            self.running.store(false, Ordering::SeqCst);
+            self.signal_stop();
             let _ = prev.join();
+        }
+        if let Ok(mut stopped) = self.stop_signal.0.lock() {
+            *stopped = false;
         }
         self.running.store(true, Ordering::SeqCst);
 
         let energy = Arc::clone(&self.energy);
         let sensitivity = Arc::clone(&self.sensitivity);
+        let target_fps = Arc::clone(&self.target_fps);
         let running = Arc::clone(&self.running);
+        let stop_signal = Arc::clone(&self.stop_signal);
 
         *slot = Some(std::thread::spawn(move || {
-            capture_loop(energy, sensitivity, running);
+            capture_loop(energy, sensitivity, target_fps, running, stop_signal);
         }));
     }
 
-    /// Signal capture to stop and wait for the thread to exit.
-    pub fn stop(&self) {
-        let mut slot = self.handle.lock().unwrap();
+    fn signal_stop(&self) {
         self.running.store(false, Ordering::SeqCst);
-        if let Some(handle) = slot.take() {
-            let _ = handle.join();
-        }
-        // Clear stale bands so a mode switch doesn't briefly show frozen values.
-        if let Ok(mut eng) = self.energy.lock() {
-            for v in eng.iter_mut() {
-                *v = 0.0;
-            }
+        if let Ok(mut stopped) = self.stop_signal.0.lock() {
+            *stopped = true;
+            self.stop_signal.1.notify_all();
         }
     }
 
-    /// Start or stop capture depending on whether the mode needs audio.
+    pub fn stop(&self) {
+        let mut slot = self.handle.lock().unwrap();
+        self.signal_stop();
+        if let Some(handle) = slot.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut eng) = self.energy.lock() {
+            eng.fill(0.0);
+        }
+    }
+
     pub fn set_needed(&self, needed: bool) {
         let mut slot = self.handle.lock().unwrap();
-
-        // Drop a finished thread (e.g. capture failed to initialise) so it can retry.
         if slot.as_ref().is_some_and(|h| h.is_finished()) {
             let _ = slot.take();
         }
@@ -154,239 +190,19 @@ impl AudioVisualizer {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        self.handle
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|h| !h.is_finished())
-    }
-}
-
-/// Capture + FFT loop. Owns the cpal stream for its lifetime.
-/// Only runs while the app is in a mode that reacts to audio, so idle modes
-/// don't hold a WASAPI loopback stream open (which also keeps the audio
-/// endpoint awake) or burn CPU on an unused FFT.
-fn capture_loop(
-    energy_clone: Arc<Mutex<Vec<f32>>>,
-    sensitivity_clone: Arc<AtomicU32>,
-    running_clone: Arc<AtomicBool>,
-) {
-    let host = cpal::default_host();
-    let device = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            log::warn!("No default audio output device found for loopback capture");
-            return;
-        }
-    };
-
-    let config = match device.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("Failed to query default output config: {}", e);
-            return;
-        }
-    };
-
-    let channels = config.channels() as usize;
-    // Needed to turn FFT bins into frequencies. Captured before `config` is
-    // consumed by `config.into()` in the stream builders below.
-    let sample_rate = config.sample_rate().0 as f32;
-    let buffer = Arc::new(Mutex::new(Vec::<f32>::with_capacity(2048)));
-    let buffer_inner = Arc::clone(&buffer);
-    let buffer_i16 = Arc::clone(&buffer);
-    let buffer_u16 = Arc::clone(&buffer);
-
-    let err_fn = |err| log::error!("Audio loopback stream error: {}", err);
-
-    let stream_result = match config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(
-            &config.into(),
-            move |data: &[f32], _: &_| {
-                let mut buf = buffer_inner.lock().unwrap();
-                for frame in data.chunks(channels) {
-                    let mono = frame.iter().sum::<f32>() / channels as f32;
-                    buf.push(mono);
-                    // Amortized trim: draining per sample meant a memmove
-                    // on every one of ~48k samples/sec.
-                    if buf.len() > 4096 {
-                        let excess = buf.len() - 2048;
-                        buf.drain(0..excess);
-                    }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &config.into(),
-            move |data: &[i16], _: &_| {
-                let mut buf = buffer_i16.lock().unwrap();
-                for frame in data.chunks(channels) {
-                    let mono =
-                        frame.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32;
-                    buf.push(mono);
-                    if buf.len() > 4096 {
-                        let excess = buf.len() - 2048;
-                        buf.drain(0..excess);
-                    }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::U16 => device.build_input_stream(
-            &config.into(),
-            move |data: &[u16], _: &_| {
-                let mut buf = buffer_u16.lock().unwrap();
-                for frame in data.chunks(channels) {
-                    let mono = frame
-                        .iter()
-                        .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                        .sum::<f32>()
-                        / channels as f32;
-                    buf.push(mono);
-                    if buf.len() > 4096 {
-                        let excess = buf.len() - 2048;
-                        buf.drain(0..excess);
-                    }
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            log::warn!("Unsupported audio sample format: {:?}", other);
-            return;
-        }
-    };
-
-    let _stream = match stream_result {
-        Ok(s) => {
-            if let Err(e) = s.play() {
-                log::error!("Error starting audio stream: {}", e);
-                return;
-            }
-            s
-        }
-        Err(e) => {
-            log::warn!("Could not build loopback input stream: {}", e);
-            return;
-        }
-    };
-
-    // FFT over a Hann-windowed 2048-sample frame.
-    let mut planner = FftPlanner::new();
-    let fft = planner.plan_fft_forward(FFT_SIZE);
-    let bands_table = BandTable::new(sample_rate);
-
-    // Pre-allocated scratch buffers so the loop allocates nothing per frame.
-    let mut samples: Vec<f32> = vec![0.0; FFT_SIZE];
-    let mut input: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); FFT_SIZE];
-    // Precompute the Hann window; it never changes.
-    let window: Vec<f32> = (0..FFT_SIZE)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32).cos()))
-        .collect();
-
-    let mut raw_db = vec![-120.0f32; NUM_BANDS];
-    // Adaptive reference level. Brightness is measured relative to this, so the
-    // effect works at any volume instead of assuming a fixed dB range.
-    let mut gain_ref_db = -40.0f32;
-    let mut frame_started = Instant::now();
-
-    // Bin magnitude that corresponds to full scale, used to normalize to 0 dBFS.
-    let norm_factor = FFT_SIZE as f32 / 4.0;
-
-    while running_clone.load(Ordering::Relaxed) {
-        // ~30 FPS, matching the LED engine.
-        std::thread::sleep(std::time::Duration::from_millis(33));
-
-        {
-            let buf = buffer.lock().unwrap();
-            if buf.len() < FFT_SIZE {
-                continue;
-            }
-            samples.copy_from_slice(&buf[buf.len() - FFT_SIZE..]);
-        }
-
-        let dt = frame_started.elapsed().as_secs_f32().clamp(0.001, 0.1);
-        frame_started = Instant::now();
-
-        // Apply the window and run the transform.
-        let mut frame_peak = 0.0f32;
-        for i in 0..FFT_SIZE {
-            let v = samples[i] * window[i];
-            if v.abs() > frame_peak {
-                frame_peak = v.abs();
-            }
-            input[i] = Complex::new(v, 0.0);
-        }
-        fft.process(&mut input);
-
-        // Average magnitude per log-spaced band, converted to dBFS.
-        // NOTE: sensitivity is deliberately NOT applied here. Adding a constant dB
-        // offset to every band cancelled out against the AGC reference below, which
-        // made the knob almost a no-op. It is applied as an output gain instead.
-        let sens = (sensitivity_clone.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.1, 5.0);
-
-        for (idx, &(start, end)) in bands_table.edges.iter().enumerate() {
-            let mut sum = 0.0f32;
-            for bin in start..end.min(input.len() / 2) {
-                sum += input[bin].norm();
-            }
-            let count = (end.saturating_sub(start)).max(1) as f32;
-            let mag = sum / count;
-
-            // Normalize to full scale, then to dB, then apply the pink-noise tilt.
-            let db = 20.0 * (mag / norm_factor).max(1e-7).log10();
-            raw_db[idx] = db + bands_table.tilt_db[idx];
-        }
-
-        // Adaptive gain: track the loudest band, rise quickly, fall slowly.
-        // Everything is displayed relative to this, which keeps the display
-        // lively at low volume and prevents clipping at high volume.
-        let loudest = raw_db.iter().copied().fold(-120.0f32, f32::max);
-        if loudest > gain_ref_db {
-            gain_ref_db = loudest;
-        } else {
-            gain_ref_db = (gain_ref_db - AGC_RELEASE_DB_PER_SEC * dt).max(loudest);
-        }
-        // Reference includes headroom so peaks land below full scale.
-        let floor_db = gain_ref_db - DYNAMIC_RANGE_DB + HEADROOM_DB;
-
-        // True silence must give exactly zero, otherwise the LEDs glow faintly.
-        let is_silent = frame_peak < GATE_MAG;
-
-        if let Ok(mut eng) = energy_clone.lock() {
-            for i in 0..NUM_BANDS {
-                let target = if is_silent {
-                    0.0
-                } else {
-                    // Sensitivity is a plain output gain, so the knob behaves
-                    // predictably: 1x is the tuned default, higher reacts more.
-                    let normalized =
-                        ((raw_db[i] - floor_db) / DYNAMIC_RANGE_DB).clamp(0.0, 1.0);
-                    (normalized * sens).clamp(0.0, 1.0)
-                };
-                if target >= eng[i] {
-                    // Instant attack - lights on the same frame the sound arrives.
-                    eng[i] = target;
-                } else {
-                    // Fast, time-based release so bars fall smoothly and reach 0.
-                    eng[i] = target + (eng[i] - target) * 0.72f32.powf(dt / 0.033);
-                }
-            }
-        }
-    }
-}
-
-impl AudioVisualizer {
     pub fn get_bands(&self) -> Vec<f32> {
         if let Ok(b) = self.energy.lock() {
-            b.clone()
+            b.to_vec()
         } else {
             vec![0.0f32; NUM_BANDS]
+        }
+    }
+
+    /// Zero-allocation copy of current band levels into an existing buffer.
+    pub fn read_bands_into(&self, dst: &mut Vec<f32>) {
+        dst.resize(NUM_BANDS, 0.0);
+        if let Ok(b) = self.energy.lock() {
+            dst.copy_from_slice(&*b);
         }
     }
 
@@ -400,18 +216,259 @@ impl AudioVisualizer {
     }
 }
 
+fn open_loopback_stream(
+    host: &cpal::Host,
+    ring: &Arc<AudioRingBuffer>,
+) -> Option<(cpal::Stream, f32, String)> {
+    let device = host.default_output_device()?;
+    let dev_name = device.name().unwrap_or_default();
+    let config = match device.default_output_config() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("Failed to query default output config: {}", e);
+            return None;
+        }
+    };
+
+    let channels = config.channels().max(1) as usize;
+    let sample_rate = config.sample_rate().0 as f32;
+    let ring_f32 = Arc::clone(ring);
+    let ring_i16 = Arc::clone(ring);
+    let ring_u16 = Arc::clone(ring);
+
+    let err_fn = |err| log::error!("Audio loopback stream error: {}", err);
+
+    let stream_result = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &config.into(),
+            move |data: &[f32], _: &_| {
+                let inv_ch = 1.0 / channels as f32;
+                for frame in data.chunks_exact(channels) {
+                    let mono = frame.iter().sum::<f32>() * inv_ch;
+                    ring_f32.push(mono);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &config.into(),
+            move |data: &[i16], _: &_| {
+                let scale = 1.0 / (32768.0 * channels as f32);
+                for frame in data.chunks_exact(channels) {
+                    let mono = frame.iter().map(|&s| s as f32).sum::<f32>() * scale;
+                    ring_i16.push(mono);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &config.into(),
+            move |data: &[u16], _: &_| {
+                let scale = 1.0 / (32768.0 * channels as f32);
+                for frame in data.chunks_exact(channels) {
+                    let mono = frame.iter().map(|&s| s as f32 - 32768.0).sum::<f32>() * scale;
+                    ring_u16.push(mono);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        other => {
+            log::warn!("Unsupported audio sample format: {:?}", other);
+            return None;
+        }
+    };
+
+    match stream_result {
+        Ok(s) => {
+            if let Err(e) = s.play() {
+                log::error!("Error starting audio stream: {}", e);
+                return None;
+            }
+            Some((s, sample_rate, dev_name))
+        }
+        Err(e) => {
+            log::warn!("Could not build loopback input stream: {}", e);
+            None
+        }
+    }
+}
+
+fn capture_loop(
+    energy_clone: Arc<Mutex<[f32; NUM_BANDS]>>,
+    sensitivity_clone: Arc<AtomicU32>,
+    target_fps_clone: Arc<AtomicU32>,
+    running_clone: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let host = cpal::default_host();
+    let ring = Arc::new(AudioRingBuffer::new());
+
+    let Some((mut _stream, mut sample_rate, mut active_device_name)) =
+        open_loopback_stream(&host, &ring)
+    else {
+        log::warn!("No default audio output device available for loopback capture");
+        return;
+    };
+
+    let mut planner = FftPlanner::new();
+    let fft = planner.plan_fft_forward(FFT_SIZE);
+    let mut bands_table = BandTable::new(sample_rate);
+
+    let mut samples: Vec<f32> = vec![0.0; FFT_SIZE];
+    let mut input: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); FFT_SIZE];
+    let mut fft_scratch: Vec<Complex<f32>> =
+        vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
+    let window: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32).cos()))
+        .collect();
+
+    let mut raw_db = [-120.0f32; NUM_BANDS];
+    let mut gain_ref_db = -40.0f32;
+    let mut frame_started = Instant::now();
+    let mut last_device_check = Instant::now();
+    let norm_factor = FFT_SIZE as f32 / 4.0;
+
+    while running_clone.load(Ordering::Relaxed) {
+        let fps = target_fps_clone.load(Ordering::Relaxed).clamp(30, 60);
+        let sleep_dur = Duration::from_micros(1_000_000 / fps as u64);
+
+        // Interruptible wait: wakes immediately on `stop()`.
+        if let Ok(guard) = stop_signal.0.lock() {
+            if *guard {
+                break;
+            }
+            let _ = stop_signal.1.wait_timeout(guard, sleep_dur);
+        }
+        if !running_clone.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Detect default Windows audio output switches (e.g., Speakers -> Headphones) every 2s.
+        if last_device_check.elapsed() >= Duration::from_secs(2) {
+            last_device_check = Instant::now();
+            if let Some(cur_dev) = host.default_output_device() {
+                let cur_name = cur_dev.name().unwrap_or_default();
+                if !cur_name.is_empty() && cur_name != active_device_name {
+                    log::info!(
+                        "Default audio output changed ('{}' -> '{}'), rebuilding loopback stream",
+                        active_device_name,
+                        cur_name
+                    );
+                    if let Some((new_stream, new_rate, new_name)) =
+                        open_loopback_stream(&host, &ring)
+                    {
+                        _stream = new_stream;
+                        sample_rate = new_rate;
+                        active_device_name = new_name;
+                        bands_table = BandTable::new(sample_rate);
+                    }
+                }
+            }
+        }
+
+        if !ring.read_latest(&mut samples) {
+            continue;
+        }
+
+        let dt = frame_started.elapsed().as_secs_f32().clamp(0.001, 0.1);
+        frame_started = Instant::now();
+
+        let mut frame_peak = 0.0f32;
+        for ((&s, &w), dst) in samples.iter().zip(window.iter()).zip(input.iter_mut()) {
+            let v = s * w;
+            let a = v.abs();
+            if a > frame_peak {
+                frame_peak = a;
+            }
+            *dst = Complex::new(v, 0.0);
+        }
+
+        // Zero-allocation in-place FFT.
+        fft.process_with_scratch(&mut input, &mut fft_scratch);
+
+        let sens = (sensitivity_clone.load(Ordering::Relaxed) as f32 / 100.0).clamp(0.1, 5.0);
+        let half = input.len() / 2;
+
+        for (idx, &(start, end)) in bands_table.edges.iter().enumerate() {
+            let hi = end.min(half);
+            let slice = &input[start.min(hi)..hi];
+            let sum: f32 = slice.iter().map(|c| c.norm()).sum();
+            let count = slice.len().max(1) as f32;
+            let mag = sum / count;
+
+            let db = 20.0 * (mag / norm_factor).max(1e-7).log10();
+            raw_db[idx] = db + bands_table.tilt_db[idx];
+        }
+
+        let loudest = raw_db.iter().copied().fold(-120.0f32, f32::max);
+        if loudest > gain_ref_db {
+            gain_ref_db = loudest;
+        } else {
+            gain_ref_db = (gain_ref_db - AGC_RELEASE_DB_PER_SEC * dt).max(loudest);
+        }
+        let floor_db = gain_ref_db - DYNAMIC_RANGE_DB + HEADROOM_DB;
+        let is_silent = frame_peak < GATE_MAG;
+        let release_factor = 0.72f32.powf(dt / 0.033);
+
+        if let Ok(mut eng) = energy_clone.lock() {
+            for i in 0..NUM_BANDS {
+                let target = if is_silent {
+                    0.0
+                } else {
+                    let normalized = ((raw_db[i] - floor_db) / DYNAMIC_RANGE_DB).clamp(0.0, 1.0);
+                    (normalized * sens).clamp(0.0, 1.0)
+                };
+                if target >= eng[i] {
+                    eng[i] = target;
+                } else {
+                    eng[i] = target + (eng[i] - target) * release_factor;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn band_table_has_unique_low_frequency_bins_at_48khz() {
+        let table = BandTable::new(48_000.0);
+        // With FFT_SIZE=4096 (11.7 Hz/bin), adjacent bass bands should advance instead of
+        // collapsing onto the exact same bin pair.
+        assert_ne!(table.edges[0], table.edges[1]);
+        assert_ne!(table.edges[1], table.edges[2]);
+    }
+
+    #[test]
+    fn ring_buffer_reads_most_recent_samples_in_order() {
+        let ring = AudioRingBuffer::new();
+        for i in 0..(RING_CAP + 500) {
+            ring.push(i as f32);
+        }
+        let mut out = vec![0.0f32; 64];
+        assert!(ring.read_latest(&mut out));
+        let expected_start = (RING_CAP + 500 - 64) as f32;
+        assert_eq!(out[0], expected_start);
+        assert_eq!(out[63], (RING_CAP + 500 - 1) as f32);
+    }
+
+    #[test]
     fn test_audio_loopback() {
         let viz = AudioVisualizer::new();
         viz.start();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(120));
         let bands = viz.get_bands();
-        println!("Test audio bands output ({} bands): {:?}", NUM_BANDS, bands);
         assert_eq!(bands.len(), NUM_BANDS);
+        let t0 = Instant::now();
         viz.stop();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "stop() should wake the capture thread promptly"
+        );
     }
 }

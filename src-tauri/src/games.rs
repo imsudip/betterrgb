@@ -286,18 +286,16 @@ impl SnakeGame {
             }
             let n = (nx as usize, ny as usize);
 
-            let mut sim = self.body.clone();
             let eating = n == self.food;
-            if !eating {
-                sim.pop_front();
-            }
-            if sim.contains(&n) {
+            let tail = self.body.front().copied();
+            // Collides with any body segment other than the vacating tail.
+            if self.body.iter().any(|&seg| seg == n && (eating || Some(seg) != tail)) {
                 continue;
             }
-            sim.push_back(n);
 
-            let free = count_free(&sim, self.cols, self.rows, n);
-            if free < sim.len() {
+            let new_len = if eating { self.body.len() + 1 } else { self.body.len() };
+            let free = count_free(&self.body, eating, self.cols, self.rows, n);
+            if free < new_len {
                 continue; // would not leave room to survive
             }
 
@@ -327,11 +325,9 @@ impl SnakeGame {
                 continue;
             }
             let n = (nx as usize, ny as usize);
-            let mut sim = self.body.clone();
-            if n != self.food {
-                sim.pop_front();
-            }
-            if !sim.contains(&n) {
+            let eating = n == self.food;
+            let tail = self.body.front().copied();
+            if !self.body.iter().any(|&seg| seg == n && (eating || Some(seg) != tail)) {
                 return Some(d);
             }
         }
@@ -368,28 +364,63 @@ impl Board for SnakeGame {
 }
 
 /// Flood fill the open cells reachable from `from`, treating the body as walls.
+/// Uses stack storage for typical panels (<= 256 cells) to avoid heap allocations.
 fn count_free(
     body: &VecDeque<(usize, usize)>,
+    eating: bool,
     cols: usize,
     rows: usize,
     from: (usize, usize),
 ) -> usize {
-    if cols == 0 || rows == 0 {
+    let total = cols * rows;
+    if total == 0 {
         return 0;
     }
-    let mut blocked = vec![false; cols * rows];
-    for &(x, y) in body {
-        // The head occupies `from`, and we want to count it as reachable space.
-        if (x, y) != from {
+
+    let mut blocked_stack = [false; 256];
+    let mut blocked_heap = Vec::new();
+    let blocked: &mut [bool] = if total <= blocked_stack.len() {
+        &mut blocked_stack[..total]
+    } else {
+        blocked_heap.resize(total, false);
+        &mut blocked_heap
+    };
+
+    let skip_front = usize::from(!eating);
+    for &(x, y) in body.iter().skip(skip_front) {
+        if (x, y) != from && y < rows && x < cols {
             blocked[y * cols + x] = true;
         }
     }
 
-    let mut stack = vec![from];
+    let mut stack_buf = [(0usize, 0usize); 256];
+    let mut stack_heap = Vec::new();
+    let mut sp = 0usize;
+    let use_stack = total <= stack_buf.len();
+
+    if use_stack {
+        stack_buf[0] = from;
+        sp = 1;
+    } else {
+        stack_heap.push(from);
+    }
     blocked[from.1 * cols + from.0] = true;
     let mut count = 0;
 
-    while let Some((x, y)) = stack.pop() {
+    loop {
+        let next = if use_stack {
+            if sp == 0 {
+                None
+            } else {
+                sp -= 1;
+                Some(stack_buf[sp])
+            }
+        } else {
+            stack_heap.pop()
+        };
+        let Some((x, y)) = next else {
+            break;
+        };
         count += 1;
         for (dx, dy) in [(0isize, 1isize), (1, 0), (0, -1), (-1, 0)] {
             let (nx, ny) = (x as isize + dx, y as isize + dy);
@@ -397,9 +428,15 @@ fn count_free(
                 continue;
             }
             let (nx, ny) = (nx as usize, ny as usize);
-            if !blocked[ny * cols + nx] {
-                blocked[ny * cols + nx] = true;
-                stack.push((nx, ny));
+            let idx = ny * cols + nx;
+            if !blocked[idx] {
+                blocked[idx] = true;
+                if use_stack {
+                    stack_buf[sp] = (nx, ny);
+                    sp += 1;
+                } else {
+                    stack_heap.push((nx, ny));
+                }
             }
         }
     }
@@ -476,7 +513,7 @@ fn rotate(cells: &[(i8, i8)]) -> Vec<(i8, i8)> {
 ///
 /// The previous implementation skipped straight to the resting position, so the
 /// panel showed a new shape appearing at the bottom mid-stack with no explanation
-/// - which read as random shapes overlapping. Every move is now an animated phase
+/// — which read as random shapes overlapping. Every move is now an animated phase
 /// so the drop is legible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -488,34 +525,33 @@ enum Phase {
     Clearing,
 }
 
+type ActivePiece = (Vec<(i8, i8)>, u8, i8, i8, usize);
+
 pub struct TetrisGame {
     cols: usize,
     rows: usize,
     /// `board[row][col]`, row 0 is the BOTTOM of the fan.
     board: Vec<Vec<Option<u8>>>,
     /// Active piece: footprint, palette colour, position, and the orientation
-    /// index it currently holds. `rot` is kept even while falling so the rotation
-    /// animation can resume without re-deriving the orientation.
-    active: Option<(Vec<(i8, i8)>, u8, i8, i8, usize)>,
+    /// index it currently holds.
+    active: Option<ActivePiece>,
     /// Orientation the AI has decided the piece should end up in.
     target_rot: usize,
-    /// Column the AI decided the piece should land in. The piece slides toward it
-    /// as it falls, one column per gravity step, so the AI's plan is visible
-    /// instead of being discarded at spawn.
+    /// Column the AI decided the piece should land in.
     target_x: i8,
     phase: Phase,
     phase_timer: f32,
     /// Accumulated flash time, used to blink the completed rows.
     clear_timer: f32,
-    /// Exactly which rows completed and are now flashing. The blink must apply to
-    /// these rows ONLY - deriving them from the falling piece made the whole piece
-    /// flash instead of the finished line.
+    /// Exactly which rows completed and are now flashing.
     clearing_rows: Vec<usize>,
     /// Rows removed, purely informational for the preview.
     lines_cleared: u32,
     rng: Rng,
     /// Seconds per gravity step, already divided by the user's speed multiplier.
     step_secs: f32,
+    /// Speed multiplier applied to spawn/rotate/clear timings too.
+    speed_mult: f32,
 }
 
 impl TetrisGame {
@@ -534,6 +570,7 @@ impl TetrisGame {
             lines_cleared: 0,
             rng: Rng::new(0x1234_5677),
             step_secs: TETRIS_STEP_SECS,
+            speed_mult: 1.0,
         };
         g.reset();
         g
@@ -607,42 +644,71 @@ impl TetrisGame {
         y
     }
 
-    /// Score a hypothetical placement. Classic heuristics: reward completed lines,
-    /// penalise height, buried holes and a jagged surface.
+    /// Score a hypothetical placement using stack buffers (zero heap allocations
+    /// for boards up to 256 cells).
     fn evaluate(&self, cells: &[(i8, i8)], x: i8, y: i8) -> f32 {
-        let mut grid = vec![vec![false; self.cols]; self.rows];
+        let total = self.rows * self.cols;
+        let mut grid_stack = [false; 256];
+        let mut grid_heap = Vec::new();
+        let grid: &mut [bool] = if total <= grid_stack.len() {
+            &mut grid_stack[..total]
+        } else {
+            grid_heap.resize(total, false);
+            &mut grid_heap
+        };
+
         for (r, row) in self.board.iter().enumerate() {
+            let base = r * self.cols;
             for (c, v) in row.iter().enumerate() {
-                grid[r][c] = v.is_some();
+                grid[base + c] = v.is_some();
             }
         }
         for &(cx, cy) in cells {
             let (px, py) = ((x + cx) as usize, (y + cy) as usize);
             if py < self.rows && px < self.cols {
-                grid[py][px] = true;
+                grid[py * self.cols + px] = true;
             }
         }
 
-        // Remove completed rows and remember how many.
-        let mut cleared = 0.0;
-        let mut kept: Vec<Vec<bool>> = Vec::with_capacity(self.rows);
-        for row in grid.into_iter() {
-            if row.iter().all(|&c| c) {
+        // Compact non-full rows downward in place.
+        let mut cleared = 0.0f32;
+        let mut write_r = 0usize;
+        for r in 0..self.rows {
+            let base = r * self.cols;
+            let full = grid[base..base + self.cols].iter().all(|&c| c);
+            if full {
                 cleared += 1.0;
             } else {
-                kept.push(row);
+                if write_r != r {
+                    let dst = write_r * self.cols;
+                    for c in 0..self.cols {
+                        grid[dst + c] = grid[base + c];
+                    }
+                }
+                write_r += 1;
             }
         }
-        while kept.len() < self.rows {
-            kept.push(vec![false; self.cols]);
+        for r in write_r..self.rows {
+            let base = r * self.cols;
+            for c in 0..self.cols {
+                grid[base + c] = false;
+            }
         }
 
-        let mut heights = vec![0i32; self.cols];
+        let mut heights_stack = [0i32; 16];
+        let mut heights_heap = Vec::new();
+        let heights: &mut [i32] = if self.cols <= heights_stack.len() {
+            &mut heights_stack[..self.cols]
+        } else {
+            heights_heap.resize(self.cols, 0);
+            &mut heights_heap
+        };
+
         let mut holes = 0i32;
         for c in 0..self.cols {
             let mut found = false;
             for r in (0..self.rows).rev() {
-                if kept[r][c] {
+                if grid[r * self.cols + c] {
                     if !found {
                         heights[c] = (r + 1) as i32;
                         found = true;
@@ -733,35 +799,34 @@ impl TetrisGame {
         } else {
             Phase::Rotating
         };
-        self.phase_timer = TETRIS_SPAWN_HOLD_SECS;
+        self.phase_timer = (TETRIS_SPAWN_HOLD_SECS / self.speed_mult).clamp(0.03, 0.8);
     }
 
-    /// Advance the game by `dt` seconds of real time.
-    ///
-    /// The phase machine means the timer length depends on what is happening, so
-    /// unlike snake this cannot be a simple accumulator over `step_secs`.
+    /// Advance the game by `dt` seconds of real time, carrying over fractional
+    /// timer remainders so play speed stays accurate across 30 / 60 / 120 FPS.
     pub fn step(&mut self, dt: f32) {
         if self.cols == 0 || self.rows == 0 {
             return;
         }
+        let dt = dt.clamp(0.0, 0.5);
         self.phase_timer -= dt;
+        if self.phase == Phase::Clearing {
+            self.clear_timer += dt;
+        }
 
-        match self.phase {
-            Phase::Rotating => {
-                if self.phase_timer <= 0.0 {
-                    self.rotate_once();
-                }
+        let mut steps = 0;
+        while self.phase_timer <= 0.0 && steps < 4 {
+            let overshoot = self.phase_timer; // <= 0.0
+            match self.phase {
+                Phase::Rotating => self.rotate_once(),
+                Phase::Falling => self.gravity(),
+                Phase::Clearing => self.finish_clear(),
             }
-            Phase::Falling => {
-                if self.phase_timer <= 0.0 {
-                    self.gravity();
-                }
-            }
-            Phase::Clearing => {
-                self.clear_timer += dt;
-                if self.phase_timer <= 0.0 {
-                    self.finish_clear();
-                }
+            // Carry over sub-frame remainder without double-advancing past a full step.
+            self.phase_timer = (self.phase_timer + overshoot).max(0.0);
+            steps += 1;
+            if self.phase_timer > 0.0 {
+                break;
             }
         }
     }
@@ -800,7 +865,7 @@ impl TetrisGame {
                     Phase::Falling
                 };
                 self.phase_timer = if still_turning {
-                    TETRIS_ROTATE_STEP_SECS
+                    (TETRIS_ROTATE_STEP_SECS / self.speed_mult).clamp(0.02, 0.5)
                 } else {
                     self.step_secs
                 };
@@ -860,7 +925,7 @@ impl TetrisGame {
             self.lock_piece(cells, color, x, y);
             self.clearing_rows = completed;
             self.phase = Phase::Clearing;
-            self.phase_timer = TETRIS_CLEAR_FLASH_SECS;
+            self.phase_timer = (TETRIS_CLEAR_FLASH_SECS / self.speed_mult).clamp(0.12, 1.5);
             self.clear_timer = 0.0;
             return;
         }
@@ -1013,24 +1078,23 @@ impl Games {
         if self.tetris.dims() != (lanes, leds_per_lane) {
             self.tetris = TetrisGame::new(lanes, leds_per_lane);
             self.tetris.step_secs = self.tetris_step_secs();
+            self.tetris.speed_mult = self.speed;
         }
     }
 
-    /// Apply the user's speed multiplier (1.0 = the tuned default) and start the
-    /// games from a clean board.
-    ///
-    /// Restarting is deliberate: changing the speed mid-game would otherwise alter
-    /// the timing of a piece that is already falling, which looks like a glitch.
+    /// Apply the user's speed multiplier smoothly without wiping the active board.
     pub fn set_speed(&mut self, speed: f32) {
         let speed = speed.clamp(0.25, 4.0);
         if (speed - self.speed).abs() < f32::EPSILON {
             return;
         }
         self.speed = speed;
-        self.snake = SnakeGame::new(self.snake.dims().0, self.snake.dims().1);
-        self.tetris = TetrisGame::new(self.tetris.dims().0, self.tetris.dims().1);
         self.snake.step_secs = self.snake_step_secs();
         self.tetris.step_secs = self.tetris_step_secs();
+        self.tetris.speed_mult = speed;
+        if self.tetris.phase_timer > self.tetris.step_secs {
+            self.tetris.phase_timer = self.tetris.step_secs;
+        }
     }
 
     fn snake_step_secs(&self) -> f32 {
@@ -1340,11 +1404,10 @@ mod tests {
                 let before = g.active.clone();
                 g.step(TETRIS_CLEAR_FLASH_SECS / 4.0);
                 if g.is_flashing() {
-                    match (&before, &g.active) {
-                        (Some((_, _, x1, y1, _)), Some((_, _, x2, y2, _))) => {
-                            assert_eq!((x1, y1), (x2, y2), "piece moved during the clear flash");
-                        }
-                        _ => {}
+                    if let (Some((_, _, x1, y1, _)), Some((_, _, x2, y2, _))) =
+                        (&before, &g.active)
+                    {
+                        assert_eq!((x1, y1), (x2, y2), "piece moved during the clear flash");
                     }
                 }
             }

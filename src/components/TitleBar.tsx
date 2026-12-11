@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, memo } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Minus,
@@ -10,49 +11,75 @@ import {
   RefreshCw,
   Clock,
 } from "lucide-react";
+import { formatSleepTimer } from "../types";
 
 interface TitleBarProps {
   connected: boolean;
+  deviceLabel: string;
   currentColorHex: string;
   isOff: boolean;
   onTogglePower: () => void;
   onStartOpenRgb: () => void;
   onStopArmoury: () => void;
   startingOpenRgb: boolean;
-  sleepTimerMinutes: number | null;
+  sleepTimerSeconds: number | null;
   onCancelSleepTimer: () => void;
 }
 
-export const TitleBar: React.FC<TitleBarProps> = ({
+export const TitleBar: React.FC<TitleBarProps> = memo(function TitleBar({
   connected,
+  deviceLabel,
   currentColorHex,
   isOff,
   onTogglePower,
   onStartOpenRgb,
   onStopArmoury,
   startingOpenRgb,
-  sleepTimerMinutes,
+  sleepTimerSeconds,
   onCancelSleepTimer,
-}) => {
+}) {
   const [isMaximized, setIsMaximized] = useState(false);
 
   useEffect(() => {
-    const checkMaximized = async () => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+
+    const syncMaximized = async () => {
       try {
         const win = getCurrentWindow();
         const max = await win.isMaximized();
-        setIsMaximized(max);
+        if (!disposed) setIsMaximized(max);
       } catch {
-        // Fallback for non-tauri dev environment
+        // Non-tauri dev environment
       }
     };
-    checkMaximized();
+
+    syncMaximized();
+
+    try {
+      const win = getCurrentWindow();
+      win
+        .onResized(() => {
+          syncMaximized();
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore
+    }
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   const handleMinimize = async () => {
     try {
-      const win = getCurrentWindow();
-      await win.minimize();
+      await getCurrentWindow().minimize();
     } catch (e) {
       console.warn(e);
     }
@@ -70,10 +97,14 @@ export const TitleBar: React.FC<TitleBarProps> = ({
 
   const handleClose = async () => {
     try {
-      const win = getCurrentWindow();
-      await win.close();
-    } catch (e) {
-      console.warn(e);
+      // Destroys WebView2 cleanly to reclaim ~430 MB RAM while keeping Rust engine alive in tray.
+      await invoke("hide_to_tray");
+    } catch {
+      try {
+        await getCurrentWindow().close();
+      } catch (e) {
+        console.warn(e);
+      }
     }
   };
 
@@ -89,12 +120,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       return;
     }
     try {
-      const win = getCurrentWindow();
-      await win.startDragging();
+      await getCurrentWindow().startDragging();
     } catch (err) {
       console.warn("startDragging error:", err);
     }
   };
+
+  const sleepLabel = formatSleepTimer(sleepTimerSeconds);
 
   return (
     <header
@@ -104,10 +136,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       className="h-12 w-full select-none flex items-center justify-between px-3 border-b border-white/[0.08] bg-[#07090e] z-50 shrink-0 cursor-default"
     >
       {/* Left: Branding & Status Badge */}
-      <div className="flex items-center gap-2.5 pointer-events-none">
-        {/* Dynamic Logo Icon */}
+      <div className="flex items-center gap-2.5 pointer-events-none min-w-0">
         <div
-          className="h-7 w-7 rounded-lg flex items-center justify-center transition-all duration-700 relative overflow-hidden p-0.5"
+          className="h-7 w-7 rounded-lg flex items-center justify-center transition-all duration-700 relative overflow-hidden p-0.5 shrink-0"
           style={{
             backgroundColor: isOff ? "#1e293b" : `${currentColorHex}22`,
             boxShadow: isOff ? "none" : `0 0 16px ${currentColorHex}88`,
@@ -121,18 +152,17 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           />
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="font-semibold text-xs tracking-tight bg-gradient-to-r from-white via-slate-200 to-slate-400 bg-clip-text text-transparent">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-semibold text-xs tracking-tight bg-gradient-to-r from-white via-slate-200 to-slate-400 bg-clip-text text-transparent shrink-0">
             betterRGB
           </span>
-          <span className="text-[10px] font-medium tracking-wide uppercase px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-slate-400">
-            PRIME B760M-A
+          <span className="text-[10px] font-medium tracking-wide uppercase px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-slate-400 truncate max-w-[200px]">
+            {deviceLabel}
           </span>
         </div>
 
-        {/* Server status pill */}
         <div
-          className={`flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium border ml-1 ${
+          className={`flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium border ml-1 shrink-0 ${
             connected
               ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"
               : "bg-amber-500/10 border-amber-500/30 text-amber-300"
@@ -148,15 +178,14 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <span>{connected ? "SDK Connected" : "Connecting..."}</span>
         </div>
 
-        {/* Sleep Timer Indicator */}
-        {sleepTimerMinutes !== null && (
+        {sleepLabel !== null && (
           <button
             onClick={onCancelSleepTimer}
             title="Click to cancel sleep timer"
-            className="pointer-events-auto flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] hover:bg-cyan-500/25 transition-all cursor-pointer"
+            className="pointer-events-auto flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] hover:bg-cyan-500/25 transition-all cursor-pointer shrink-0"
           >
             <Clock className="h-3 w-3" />
-            <span>Auto-Off: {sleepTimerMinutes}m</span>
+            <span>Auto-Off: {sleepLabel}</span>
           </button>
         )}
       </div>
@@ -165,8 +194,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       <div data-tauri-drag-region className="flex-1 h-full" />
 
       {/* Right: Quick Action Pills & Window Controls */}
-      <div className="flex items-center gap-1">
-        {/* If OpenRGB not connected, show quick launch */}
+      <div className="flex items-center gap-1 shrink-0">
         {!connected && (
           <button
             onClick={onStartOpenRgb}
@@ -178,7 +206,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           </button>
         )}
 
-        {/* Armoury Crate Pause */}
         <button
           onClick={onStopArmoury}
           title="Pause Asus LightingService if it conflicts with motherboard headers"
@@ -188,7 +215,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <span className="text-[11px]">Free Headers</span>
         </button>
 
-        {/* Quick Blackout / Power Toggle */}
         <button
           onClick={onTogglePower}
           title={isOff ? "Turn Lighting ON" : "Instant Blackout (Turn OFF)"}
@@ -202,7 +228,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <span className="text-[11px]">{isOff ? "LEDs OFF" : "Blackout"}</span>
         </button>
 
-        {/* Native-style Window Control Buttons */}
         <div className="flex items-center">
           <button
             onClick={handleMinimize}
@@ -227,7 +252,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <button
             onClick={handleClose}
             className="h-8 w-8 flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-red-600 transition-colors cursor-pointer"
-            title="Close"
+            title="Close to Tray (Frees WebView RAM)"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -235,4 +260,4 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
     </header>
   );
-};
+});

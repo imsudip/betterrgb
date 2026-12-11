@@ -148,7 +148,7 @@ mod tests {
     fn glyph_heights_are_in_range() {
         for c in "ABCXYZ019!?.- _+".chars() {
             let h = glyph(c).height;
-            assert!(h >= 1 && h <= GLYPH_MAX_H, "{c} has height {h}");
+            assert!((1..=GLYPH_MAX_H).contains(&h), "{c} has height {h}");
         }
     }
 

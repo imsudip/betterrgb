@@ -51,6 +51,12 @@ export interface PanelLayout {
   bass_at_top: boolean;
 }
 
+export interface BleDeviceInfo {
+  address: string;
+  name: string;
+  rssi: number;
+}
+
 export interface AppStatePayload {
   state_version: number;
   connected: boolean;
@@ -80,6 +86,12 @@ export interface AppStatePayload {
   actual_fps: number;
   target_zone: number | null;
   sleep_timer_remaining_secs: number | null;
+  ble_connected: boolean;
+  ble_scanning: boolean;
+  ble_device_address: string | null;
+  ble_device_name: string | null;
+  ble_status: string;
+  ble_discovered: BleDeviceInfo[];
 }
 
 export interface Profile {
@@ -143,6 +155,12 @@ export const INITIAL_STATE: AppStatePayload = {
   actual_fps: 0,
   target_zone: 1,
   sleep_timer_remaining_secs: null,
+  ble_connected: false,
+  ble_scanning: false,
+  ble_device_address: null,
+  ble_device_name: null,
+  ble_status: "Idle",
+  ble_discovered: [],
 };
 
 export const PRESET_COLORS: { name: string; hex: string; rgb: RgbColor }[] = [

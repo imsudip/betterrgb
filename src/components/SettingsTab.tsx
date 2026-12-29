@@ -1,11 +1,14 @@
 import React, { memo } from "react";
 import {
+  Bluetooth,
   Gauge,
   Layers,
   Monitor,
   PowerOff,
+  Search,
   Settings,
   ShieldCheck,
+  Unplug,
 } from "lucide-react";
 import { APP_VERSION, type AppStatePayload } from "../types";
 
@@ -14,9 +17,13 @@ interface SettingsTabProps {
   deviceLabel: string;
   autostartEnabled: boolean;
   loadingAutostart: boolean;
+  scanningBle: boolean;
   onToggleAutostart: () => void;
   onTargetFpsChange: (fps: number) => void;
   onTargetZoneChange: (zone: number | null) => void;
+  onScanBle: () => void;
+  onConnectBle: (address: string, name?: string) => void;
+  onDisconnectBle: () => void;
   onQuitApp: () => void;
 }
 
@@ -44,9 +51,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = memo(
     deviceLabel,
     autostartEnabled,
     loadingAutostart,
+    scanningBle,
     onToggleAutostart,
     onTargetFpsChange,
     onTargetZoneChange,
+    onScanBle,
+    onConnectBle,
+    onDisconnectBle,
     onQuitApp,
   }) {
     const firstDeviceZones = state.devices[0]?.zones ?? [];
@@ -121,8 +132,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = memo(
           <p className="text-xs text-slate-400 leading-relaxed">
             Targeting only the populated ARGB header sends 2 USB HID packets per
             frame instead of 7–19, unlocking a 250–333 FPS USB ceiling on ASUS
-            Aura controllers. Choose &quot;All Zones&quot; to mirror across
-            every header.
+            Aura controllers. Single-zone or non-matching OpenRGB devices
+            automatically fall back to all available zones so they stay lit.
           </p>
           <div className="flex flex-wrap gap-2">
             <button
@@ -137,7 +148,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = memo(
             </button>
             {firstDeviceZones.length > 0
               ? firstDeviceZones
-                  .filter((z) => z.leds_count > 1)
+                  .filter((z) => z.leds_count > 0)
                   .map((z) => (
                     <button
                       key={z.id}
@@ -165,6 +176,98 @@ export const SettingsTab: React.FC<SettingsTabProps> = memo(
                   </button>
                 ))}
           </div>
+        </div>
+
+        {/* Govee BLE Direct Output (e.g. H6178 TV Backlight) */}
+        <div className="glass-panel rounded-2xl p-5 border border-white/[0.08] flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-sm font-bold text-white flex items-center gap-2">
+              <Bluetooth className="h-4 w-4 text-sky-400" />
+              Govee BLE Strip (Direct Bluetooth)
+            </span>
+            <span
+              className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold ${
+                state.ble_connected
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : state.ble_device_address
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                    : "border-slate-700 bg-slate-800/40 text-slate-400"
+              }`}
+            >
+              {state.ble_connected
+                ? `Connected${state.ble_device_name ? `: ${state.ble_device_name}` : ""}`
+                : state.ble_device_address
+                  ? "Reconnecting..."
+                  : "Not Connected"}
+            </span>
+          </div>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Directly controls Bluetooth-only Govee strips such as the{" "}
+            <strong className="text-slate-200">H6178</strong> over Windows BLE
+            GATT (no OpenRGB driver required). Because these strips are
+            single-zone RGB, they mirror the active effect&apos;s dominant color
+            at ~13 Hz.
+          </p>
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <span className="text-[11px] font-mono text-slate-400">
+              Status: {state.ble_status}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={onScanBle}
+                disabled={scanningBle}
+                className="px-3 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-50 text-sky-300 text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5"
+              >
+                <Search className="h-3.5 w-3.5" />
+                {scanningBle ? "Scanning..." : "Scan Govee BLE"}
+              </button>
+              {state.ble_device_address && (
+                <button
+                  onClick={onDisconnectBle}
+                  className="px-3 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 text-red-300 text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5"
+                >
+                  <Unplug className="h-3.5 w-3.5" />
+                  Disconnect
+                </button>
+              )}
+            </div>
+          </div>
+          {state.ble_discovered.length > 0 && (
+            <div className="flex flex-col gap-1.5 pt-1">
+              {state.ble_discovered.map((dev) => {
+                const isSelected = state.ble_device_address === dev.address;
+                return (
+                  <div
+                    key={dev.address}
+                    className="flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 border border-white/[0.06]"
+                  >
+                    <div className="flex flex-col">
+                      <span className="text-xs font-semibold text-white">
+                        {dev.name}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {dev.address} • {dev.rssi} dBm
+                      </span>
+                    </div>
+                    <button
+                      onClick={() => onConnectBle(dev.address, dev.name)}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-all cursor-pointer ${
+                        isSelected
+                          ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-300"
+                          : "border-white/[0.1] bg-white/[0.04] text-slate-200 hover:border-sky-400/50 hover:text-sky-300"
+                      }`}
+                    >
+                      {isSelected && state.ble_connected
+                        ? "Active"
+                        : isSelected
+                          ? "Reconnect"
+                          : "Connect"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Startup Toggle Card */}

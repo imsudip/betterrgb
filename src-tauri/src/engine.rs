@@ -1,5 +1,6 @@
 use crate::audio::{AudioVisualizer, NUM_BANDS};
 use crate::font;
+use crate::govee_ble::{BleDeviceInfo, GoveeBleManager};
 use crate::openrgb::{DeviceInfo, OpenRgbClient, RgbColor, ORGB_DEFAULT_PORT};
 use crate::sensors::{ActiveWindowTracker, HardwareSensors};
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,13 @@ pub struct AppStatePayload {
     pub target_zone: Option<u32>,
     /// Remaining seconds on the Rust-managed sleep timer, if active.
     pub sleep_timer_remaining_secs: Option<u32>,
+    /// Native Govee BLE strip connection status & discovered devices.
+    pub ble_connected: bool,
+    pub ble_scanning: bool,
+    pub ble_device_address: Option<String>,
+    pub ble_device_name: Option<String>,
+    pub ble_status: String,
+    pub ble_discovered: Vec<BleDeviceInfo>,
 }
 
 /// Diagnostic test patterns used by the Debug page to characterise the hardware.
@@ -438,6 +446,12 @@ impl RgbEngine {
             actual_fps: 0.0,
             target_zone: Some(1),
             sleep_timer_remaining_secs: None,
+            ble_connected: false,
+            ble_scanning: false,
+            ble_device_address: None,
+            ble_device_name: None,
+            ble_status: "Idle".into(),
+            ble_discovered: Vec::new(),
         };
 
         Self {
@@ -489,6 +503,7 @@ impl RgbEngine {
     pub fn start(
         &self,
         audio: Arc<AudioVisualizer>,
+        ble: Arc<GoveeBleManager>,
         app: tauri::AppHandle,
         flush_config: Arc<dyn Fn() + Send + Sync>,
     ) {
@@ -500,6 +515,7 @@ impl RgbEngine {
         let version_clone = Arc::clone(&self.state_version);
         let wake_clone = Arc::clone(&self.wake);
         let audio_clone = Arc::clone(&audio);
+        let ble_clone = Arc::clone(&ble);
 
         let handle = std::thread::spawn(move || {
             let pacer = HighResPacer::new();
@@ -889,6 +905,14 @@ impl RgbEngine {
                     &mut output_colors,
                 );
 
+                // Mirror dominant color to Govee BLE strip (non-blocking, rate-limited in BLE worker).
+                let ble_color = if ping_active {
+                    RgbColor::new(255, 255, 255)
+                } else {
+                    current_rgb
+                };
+                ble_clone.set_target(ble_color, mode == AppMode::Off && !ping_active, brightness);
+
                 // 5. Transmit to OpenRGB hardware using zone-targeted updates where possible.
                 let is_connected = openrgb_client.is_some();
                 if let Some(ref mut client) = openrgb_client {
@@ -912,9 +936,9 @@ impl RgbEngine {
                         }
 
                         if debug != DebugPattern::Off {
-                            // If targeting a single zone, run the diagnostic on that zone's 0-based indices;
-                            // otherwise run across the entire controller.
-                            if let Some(tz) = target_zone {
+                            // If targeting a single zone that this device actually exposes, run the
+                            // diagnostic on that zone's 0-based indices; otherwise run across the entire controller.
+                            if let Some(tz) = effective_target_zone(dev, target_zone) {
                                 if let Some(zone) = dev.zones.iter().find(|z| z.id == tz && z.leds_count > 0) {
                                     fill_debug_frame(
                                         debug,
@@ -957,7 +981,9 @@ impl RgbEngine {
                         // Normal mode: use zone-targeted `UpdateZoneLEDs` when the device exposes zones!
                         // On ASUS PRIME B760M-A (Zone 0 = 1 SMD LED, Zones 1-3 = 39-LED ARGB headers):
                         // - Targeting Zone 1 sends ONLY 2 USB HID packets/frame instead of 7-19!
-                        // - 0-based zone indexing completely eliminates the off-by-one shift & Header-2 spillover!
+                        // - On single-zone or other controllers that do not expose the selected zone,
+                        //   `effective_target_zone` falls back to `None` so they are never forced dark.
+                        let dev_target_zone = effective_target_zone(dev, target_zone);
                         if !dev.zones.is_empty() {
                             for zone in &dev.zones {
                                 if zone.leds_count == 0 {
@@ -970,13 +996,13 @@ impl RgbEngine {
                                     scratch.resize(zone.leds_count as usize, RgbColor::BLACK);
                                 } else if is_smd_zone {
                                     // Motherboard SMD LED mirrors dominant color when all zones or zone 0 is active.
-                                    let smd_color = if target_zone.is_none() || target_zone == Some(0) {
+                                    let smd_color = if dev_target_zone.is_none() || dev_target_zone == Some(0) {
                                         current_rgb
                                     } else {
                                         RgbColor::BLACK
                                     };
                                     scratch.push(smd_color);
-                                } else if target_zone.is_some() && target_zone != Some(zone.id) {
+                                } else if dev_target_zone.is_some() && dev_target_zone != Some(zone.id) {
                                     // Non-targeted addressable header: ensure it stays dark (sent once, then skipped by diff cache!).
                                     scratch.resize(zone.leds_count as usize, RgbColor::BLACK);
                                 } else {
@@ -1064,6 +1090,13 @@ impl RgbEngine {
                     let devices_changed = payload.devices != devices_cache;
                     let sensitivity = audio_clone.get_sensitivity();
                     let rounded_fps = (actual_fps * 10.0).round() / 10.0;
+                    let ble_snap = ble_clone.snapshot();
+                    let ble_changed = payload.ble_connected != ble_snap.connected
+                        || payload.ble_scanning != ble_snap.scanning
+                        || payload.ble_device_address != ble_snap.device_address
+                        || payload.ble_device_name != ble_snap.device_name
+                        || payload.ble_status != ble_snap.status
+                        || payload.ble_discovered != ble_snap.discovered;
 
                     let changed = payload.connected != is_connected
                         || payload.active_mode != mode
@@ -1090,7 +1123,8 @@ impl RgbEngine {
                         || payload.target_fps != target_fps
                         || (payload.actual_fps - rounded_fps).abs() >= 0.5
                         || payload.target_zone != target_zone
-                        || payload.sleep_timer_remaining_secs != sleep_remaining_secs;
+                        || payload.sleep_timer_remaining_secs != sleep_remaining_secs
+                        || ble_changed;
 
                     if changed {
                         let ver = version_clone.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1128,6 +1162,14 @@ impl RgbEngine {
                         payload.actual_fps = rounded_fps;
                         payload.target_zone = target_zone;
                         payload.sleep_timer_remaining_secs = sleep_remaining_secs;
+                        if ble_changed {
+                            payload.ble_connected = ble_snap.connected;
+                            payload.ble_scanning = ble_snap.scanning;
+                            payload.ble_device_address = ble_snap.device_address;
+                            payload.ble_device_name = ble_snap.device_name;
+                            payload.ble_status = ble_snap.status;
+                            payload.ble_discovered = ble_snap.discovered;
+                        }
                     }
                     // Keep audio_bands up to date for initial `get_state` hydration.
                     if payload.audio_bands.len() != audio_bands.len() {
@@ -1189,6 +1231,19 @@ impl RgbEngine {
         if let Ok(mut slot) = self.thread_handle.lock() {
             *slot = Some(handle);
         }
+    }
+}
+
+/// Resolve the effective zone target for a specific device.
+///
+/// If the requested `target_zone` exists and has LEDs on `dev`, preserve it
+/// (keeping the 2-HID-packet fast path on multi-header motherboards).
+/// Otherwise fall back to `None` (all populated zones) so single-zone or
+/// non-ASUS controllers are never silently blacked out.
+pub fn effective_target_zone(dev: &DeviceInfo, target_zone: Option<u32>) -> Option<u32> {
+    match target_zone {
+        Some(tz) if dev.zones.iter().any(|z| z.id == tz && z.leds_count > 0) => Some(tz),
+        _ => None,
     }
 }
 
@@ -1905,5 +1960,61 @@ mod tests {
             peaks_30[0],
             peaks_120[0]
         );
+    }
+
+    #[test]
+    fn effective_target_zone_falls_back_when_zone_missing() {
+        use crate::openrgb::ZoneInfo;
+
+        let single_zone_dev = DeviceInfo {
+            id: 0,
+            name: "Single Strip".into(),
+            vendor: "Generic".into(),
+            description: String::new(),
+            version: String::new(),
+            serial: String::new(),
+            location: String::new(),
+            led_count: 30,
+            active_mode: 0,
+            zones: vec![ZoneInfo {
+                id: 0,
+                name: "Strip".into(),
+                zone_type: 1,
+                leds_min: 1,
+                leds_max: 60,
+                leds_count: 30,
+            }],
+        };
+
+        // Must NOT black out a single-zone (zone 0) device when default target_zone is Some(1)
+        assert_eq!(effective_target_zone(&single_zone_dev, Some(1)), None);
+        assert_eq!(effective_target_zone(&single_zone_dev, Some(0)), Some(0));
+        assert_eq!(effective_target_zone(&single_zone_dev, None), None);
+
+        let multi_zone_mobo = DeviceInfo {
+            zones: vec![
+                ZoneInfo {
+                    id: 0,
+                    name: "SMD".into(),
+                    zone_type: 0,
+                    leds_min: 1,
+                    leds_max: 1,
+                    leds_count: 1,
+                },
+                ZoneInfo {
+                    id: 1,
+                    name: "ARGB Header 1".into(),
+                    zone_type: 1,
+                    leds_min: 0,
+                    leds_max: 120,
+                    leds_count: 39,
+                },
+            ],
+            ..single_zone_dev
+        };
+
+        // Multi-zone boards keep the fast targeted path for zone 1
+        assert_eq!(effective_target_zone(&multi_zone_mobo, Some(1)), Some(1));
+        assert_eq!(effective_target_zone(&multi_zone_mobo, Some(2)), None);
     }
 }

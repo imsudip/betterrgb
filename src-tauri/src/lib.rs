@@ -2,6 +2,7 @@ mod audio;
 mod engine;
 mod font;
 mod games;
+mod govee_ble;
 mod openrgb;
 mod sensors;
 
@@ -9,6 +10,7 @@ use audio::AudioVisualizer;
 use engine::{
     normalize_target_fps, AppMode, AppStatePayload, DebugPattern, PanelLayout, RgbEngine, VizStyle,
 };
+use govee_ble::{BleDeviceInfo, GoveeBleManager};
 use openrgb::RgbColor;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -22,6 +24,7 @@ use tauri::{Manager, State, WebviewWindowBuilder};
 pub struct AppState {
     pub engine: Arc<RgbEngine>,
     pub audio: Arc<AudioVisualizer>,
+    pub ble: Arc<GoveeBleManager>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -48,6 +51,10 @@ struct PersistentConfig {
     /// `None` = key absent (default to Zone 1), `Some(None)` = All zones, `Some(Some(z))` = Zone z.
     #[serde(default)]
     target_zone: Option<Option<u32>>,
+    #[serde(default)]
+    govee_ble_address: Option<String>,
+    #[serde(default)]
+    govee_ble_name: Option<String>,
 }
 
 fn get_app_data_dir() -> PathBuf {
@@ -80,7 +87,12 @@ fn get_config_path() -> PathBuf {
     }
 }
 
-fn save_persistent_config_from(engine: &Arc<RgbEngine>, audio: &Arc<AudioVisualizer>) {
+fn save_persistent_config_from(
+    engine: &Arc<RgbEngine>,
+    audio: &Arc<AudioVisualizer>,
+    ble: &Arc<GoveeBleManager>,
+) {
+    let (ble_addr, ble_name) = ble.target_config();
     let data = {
         let cfg = engine.config.lock().unwrap();
         PersistentConfig {
@@ -98,6 +110,8 @@ fn save_persistent_config_from(engine: &Arc<RgbEngine>, audio: &Arc<AudioVisuali
             viz_style: Some(cfg.viz_style.as_str().to_string()),
             target_fps: Some(cfg.target_fps),
             target_zone: Some(cfg.target_zone),
+            govee_ble_address: ble_addr,
+            govee_ble_name: ble_name,
         }
     };
 
@@ -113,7 +127,11 @@ fn save_persistent_config_from(engine: &Arc<RgbEngine>, audio: &Arc<AudioVisuali
     }
 }
 
-fn load_persistent_config(engine: &Arc<RgbEngine>, audio: &Arc<AudioVisualizer>) {
+fn load_persistent_config(
+    engine: &Arc<RgbEngine>,
+    audio: &Arc<AudioVisualizer>,
+    ble: &Arc<GoveeBleManager>,
+) {
     let path = get_config_path();
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
@@ -174,6 +192,9 @@ fn load_persistent_config(engine: &Arc<RgbEngine>, audio: &Arc<AudioVisualizer>)
 
     audio.set_sensitivity(sens);
     audio.set_target_fps(target_fps);
+    if let Some(addr) = cfg.govee_ble_address.as_deref() {
+        let _ = ble.connect(addr, cfg.govee_ble_name.clone());
+    }
     log::info!(
         "Loaded persistent betterRGB settings: mode={}, brightness={}, led_count={}, fps={}, sensitivity={}",
         target_mode.as_str(),
@@ -189,7 +210,40 @@ fn get_state(state: State<'_, AppState>) -> AppStatePayload {
     let mut payload = state.inner().engine.state_payload.lock().unwrap().clone();
     payload.audio_bands = state.inner().audio.get_bands();
     payload.audio_sensitivity = state.inner().audio.get_sensitivity();
+    let ble_snap = state.inner().ble.snapshot();
+    payload.ble_connected = ble_snap.connected;
+    payload.ble_scanning = ble_snap.scanning;
+    payload.ble_device_address = ble_snap.device_address;
+    payload.ble_device_name = ble_snap.device_name;
+    payload.ble_status = ble_snap.status;
+    payload.ble_discovered = ble_snap.discovered;
     payload
+}
+
+#[tauri::command]
+async fn scan_govee_ble(state: State<'_, AppState>) -> Result<Vec<BleDeviceInfo>, String> {
+    let ble = Arc::clone(&state.inner().ble);
+    tauri::async_runtime::spawn_blocking(move || ble.scan())
+        .await
+        .map_err(|e| format!("BLE scan task failed: {}", e))?
+}
+
+#[tauri::command]
+fn connect_govee_ble(
+    address: String,
+    name: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.inner().ble.connect(&address, name)?;
+    state.inner().engine.notify_config_changed(true);
+    Ok(())
+}
+
+#[tauri::command]
+fn disconnect_govee_ble(state: State<'_, AppState>) -> Result<(), String> {
+    state.inner().ble.disconnect();
+    state.inner().engine.notify_config_changed(true);
+    Ok(())
 }
 
 #[tauri::command]
@@ -484,32 +538,30 @@ fn prepare_scoped_openrgb_config() -> Option<PathBuf> {
     None
 }
 
-/// Keep fast USB HID motherboard & standard ARGB hub detectors while skipping
-/// slow unrelated peripheral/soundcard/network probes.
+/// Skip known slow or blocking probes (SMBus without PawnIO, soundcards, network
+/// smart-home bridges) while keeping all standard USB HID motherboards, RAM,
+/// peripherals, and ARGB controllers enabled.
 fn is_fast_motherboard_detector(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    // Skip slow SMBus/PCI/soundcard/network probes that fail without PawnIO kernel drivers.
-    if lower.contains("smbus")
-        || lower.contains("soundblaster")
-        || lower.contains("creative")
-        || lower.contains("geforce")
-        || lower.contains("radeon")
-    {
-        return false;
-    }
-    lower.contains("asus aura motherboard")
-        || lower.contains("asus aura addressable")
-        || lower.contains("asus aura core")
-        || lower.contains("asus rog aura terminal")
-        || lower.contains("asrock polychrome usb")
-        || lower.contains("gigabyte rgb fusion 2 usb")
-        || lower.contains("msi mystic light")
-        || lower.contains("razer chroma addressable")
-        || lower.contains("corsair lighting node")
-        || lower.contains("corsair commander")
-        || lower.contains("nzxt hue")
-        || lower.contains("lian li")
-        || lower.contains("cooler master")
+    const SKIP_SUBSTRINGS: &[&str] = &[
+        "smbus",
+        "soundblaster",
+        "creative",
+        "geforce",
+        "radeon",
+        "e1.31",
+        "artnet",
+        "ddp",
+        "philips hue",
+        "nanoleaf",
+        "yeelight",
+        "lifx",
+        "kasa",
+        "wiz",
+        "elgato",
+        "serial",
+    ];
+    !SKIP_SUBSTRINGS.iter().any(|s| lower.contains(s))
 }
 
 /// Dynamically locates the OpenRGB executable on any device.
@@ -822,10 +874,11 @@ fn hide_to_tray(app: tauri::AppHandle) {
 fn shutdown_cleanly(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         if state.engine.take_config_dirty() {
-            save_persistent_config_from(&state.engine, &state.audio);
+            save_persistent_config_from(&state.engine, &state.audio, &state.ble);
         }
         state.engine.stop();
         state.audio.stop();
+        state.ble.stop();
     }
 }
 
@@ -954,17 +1007,23 @@ pub fn run() {
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
 
     let audio = Arc::new(AudioVisualizer::new());
+    let ble = Arc::new(GoveeBleManager::new());
     let engine = Arc::new(RgbEngine::new());
     engine.set_ui_visible(!start_minimized);
-    load_persistent_config(&engine, &audio);
+    load_persistent_config(&engine, &audio, &ble);
+    ble.start();
 
     let engine_for_setup = Arc::clone(&engine);
     let audio_for_setup = Arc::clone(&audio);
+    let ble_for_setup = Arc::clone(&ble);
 
     tauri::Builder::default()
-        .manage(AppState { engine, audio })
+        .manage(AppState { engine, audio, ble })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            scan_govee_ble,
+            connect_govee_ble,
+            disconnect_govee_ble,
             set_mode,
             set_brightness,
             set_static_color,
@@ -1010,11 +1069,13 @@ pub fn run() {
             // Start the Rust RGB tick engine with debounced disk flush callback.
             let flush_engine = Arc::clone(&engine_for_setup);
             let flush_audio = Arc::clone(&audio_for_setup);
+            let flush_ble = Arc::clone(&ble_for_setup);
             let flush_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                save_persistent_config_from(&flush_engine, &flush_audio);
+                save_persistent_config_from(&flush_engine, &flush_audio, &flush_ble);
             });
             engine_for_setup.start(
                 Arc::clone(&audio_for_setup),
+                Arc::clone(&ble_for_setup),
                 app.handle().clone(),
                 flush_cb,
             );

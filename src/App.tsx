@@ -56,6 +56,7 @@ export default function App() {
 
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [loadingAutostart, setLoadingAutostart] = useState(false);
+  const [scanningBle, setScanningBle] = useState(false);
 
   const [customProfiles, setCustomProfiles] = useState<Profile[]>(() => {
     try {
@@ -486,6 +487,55 @@ export default function App() {
     }
   }, [autostartEnabled, showToast]);
 
+  const handleScanBle = useCallback(async () => {
+    try {
+      setScanningBle(true);
+      showToast("Scanning for Govee BLE devices...");
+      const devs = await invoke<{ address: string; name: string; rssi: number }[]>(
+        "scan_govee_ble",
+      );
+      setState((prev) => ({
+        ...prev,
+        ble_discovered: devs,
+        ble_scanning: false,
+        ble_status:
+          devs.length === 0
+            ? "No Govee BLE devices found"
+            : `Found ${devs.length} Govee BLE device(s)`,
+      }));
+      showToast(
+        devs.length === 0
+          ? "No Govee BLE devices found nearby"
+          : `Found ${devs.length} Govee BLE device(s)`,
+      );
+    } catch (e: unknown) {
+      showToast(`BLE scan error: ${String(e)}`);
+    } finally {
+      setScanningBle(false);
+    }
+  }, [showToast]);
+
+  const handleConnectBle = useCallback(
+    async (address: string, name?: string) => {
+      try {
+        await invoke("connect_govee_ble", { address, name: name ?? null });
+        showToast(`Connecting to ${name || address}...`);
+      } catch (e: unknown) {
+        showToast(`BLE connect error: ${String(e)}`);
+      }
+    },
+    [showToast],
+  );
+
+  const handleDisconnectBle = useCallback(async () => {
+    try {
+      await invoke("disconnect_govee_ble");
+      showToast("Govee BLE disconnected");
+    } catch (e: unknown) {
+      showToast(`BLE disconnect error: ${String(e)}`);
+    }
+  }, [showToast]);
+
   const handleQuitApp = useCallback(async () => {
     try {
       await invoke("quit_app");
@@ -610,9 +660,13 @@ export default function App() {
               deviceLabel={deviceLabel}
               autostartEnabled={autostartEnabled}
               loadingAutostart={loadingAutostart}
+              scanningBle={scanningBle || state.ble_scanning}
               onToggleAutostart={handleToggleAutostart}
               onTargetFpsChange={handleTargetFpsChange}
               onTargetZoneChange={handleTargetZoneChange}
+              onScanBle={handleScanBle}
+              onConnectBle={handleConnectBle}
+              onDisconnectBle={handleDisconnectBle}
               onQuitApp={handleQuitApp}
             />
           )}
